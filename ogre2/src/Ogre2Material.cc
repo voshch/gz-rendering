@@ -16,6 +16,14 @@
  */
 
 #include <cstddef>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <system_error>
+#include <unordered_map>
+#include <vector>
 
 // Note this include is placed in the src file because
 // otherwise ogre produces compile errors
@@ -53,6 +61,87 @@
 #include "gz/rendering/ogre2/Ogre2RenderEngine.hh"
 #include "gz/rendering/ogre2/Ogre2Scene.hh"
 
+/// \brief Check whether two files hold the same bytes.
+/// \param[in] _a Path of the first file
+/// \param[in] _b Path of the second file
+/// \return True if both files can be read and are equal
+static bool EqualFiles(const std::string &_a, const std::string &_b)
+{
+  std::error_code error;
+  const auto size = std::filesystem::file_size(_a, error);
+  if (error || size != std::filesystem::file_size(_b, error) || error)
+    return false;
+
+  std::ifstream a(_a, std::ios::binary);
+  std::ifstream b(_b, std::ios::binary);
+  std::vector<char> bufferA(1u << 16u);
+  std::vector<char> bufferB(bufferA.size());
+  while (a && b)
+  {
+    a.read(bufferA.data(), bufferA.size());
+    b.read(bufferB.data(), bufferB.size());
+    if (a.gcount() != b.gcount() ||
+        std::memcmp(bufferA.data(), bufferB.data(), a.gcount()) != 0)
+    {
+      return false;
+    }
+  }
+  return a.eof() && b.eof();
+}
+
+/// \brief Name a texture is registered under in Ogre.
+/// \param[in] _texture Path of a texture file, or the name of a texture
+/// loaded from memory
+/// \return The resolved path of the file, so that different files sharing a
+/// base name stay apart. Equal files sharing a base name get the path of the
+/// first one, so that they are loaded once. The name of a texture that is not
+/// a file is returned unchanged.
+static std::string TextureResourceName(const std::string &_texture)
+{
+  if (!gz::common::isFile(_texture))
+    return _texture;
+
+  std::error_code error;
+  const std::filesystem::path path(_texture);
+  auto resolved = std::filesystem::canonical(path, error);
+  // Ogre selects the image codec by the file extension
+  if (error || resolved.extension() != path.extension())
+    resolved = std::filesystem::absolute(path, error).lexically_normal();
+  if (error)
+    return _texture;
+
+  static std::mutex mutex;
+  static std::unordered_map<std::string, std::string> names;
+  static std::unordered_map<std::string, std::vector<std::string>> namesByBase;
+
+  const std::string file = resolved.string();
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto known = names.find(file);
+  if (known != names.end() && gz::common::isFile(known->second))
+    return known->second;
+
+  auto &candidates = namesByBase[resolved.filename().string()];
+  for (const auto &candidate : candidates)
+  {
+    if (candidate == file || EqualFiles(candidate, file))
+      return names[file] = candidate;
+  }
+  candidates.push_back(file);
+  return names[file] = file;
+}
+
+/// \brief Make a texture file loadable by Ogre.
+/// \param[in] _texture Path of the texture file
+/// \return The name the texture is registered under
+static std::string AddTextureResource(const std::string &_texture)
+{
+  std::string name = TextureResourceName(_texture);
+  std::string dirPath = gz::common::parentPath(name);
+  auto &manager = Ogre::ResourceGroupManager::getSingleton();
+  if (!manager.resourceLocationExists(dirPath))
+    manager.addResourceLocation(dirPath, "FileSystem", "General");
+  return name;
+}
 
 /// \brief Private data for the Ogre2Material class
 class gz::rendering::Ogre2MaterialPrivate
@@ -936,29 +1025,12 @@ void Ogre2Material::UpdateShaderParams(ConstShaderParamsPtr _params,
       name_param.second.Value(value, uvSetIndex);
       ShaderParam::ParamType type = name_param.second.Type();
 
-      std::string baseName = value;
-      std::string dirPath = value;
-      if (common::isFile(value))
-      {
-        baseName = common::basename(value);
-        size_t idx = value.rfind(baseName);
-        if (idx != std::string::npos)
-        {
-          dirPath = value.substr(0, idx);
-          if (!dirPath.empty() &&
-            !Ogre::ResourceGroupManager::getSingleton().resourceLocationExists(
-            dirPath))
-          {
-            Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
-                dirPath, "FileSystem", "General");
-          }
-        }
-      }
-      else
+      if (!common::isFile(value))
       {
         gzerr << "Shader param texture not found: " << value << std::endl;
         continue;
       }
+      std::string baseName = AddTextureResource(value);
 
       // get the material and create the texture unit state if it does not exist
       auto mat = this->Material();
@@ -1077,42 +1149,10 @@ Ogre::HlmsPbsDatablock *Ogre2Material::Datablock() const
 void Ogre2Material::SetTextureMapImpl(const std::string &_texture,
   Ogre::PbsTextureTypes _type)
 {
-  // FIXME(anyone) need to keep baseName = _texture for all meshes. Refer to
-  // https://github.com/gazebosim/gz-rendering/issues/139
-  // for more details
-  std::string baseName = _texture;
-  if (common::isFile(_texture))
-  {
-    baseName = common::basename(_texture);
-    size_t idx = _texture.rfind(baseName);
-    if (idx != std::string::npos)
-    {
-      std::string dirPath = _texture.substr(0, idx);
-      if (!dirPath.empty() &&
-          !Ogre::ResourceGroupManager::getSingleton().resourceLocationExists(
-          dirPath))
-      {
-        Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
-            dirPath, "FileSystem", "General");
-      }
-    }
-  }
-  else
-  {
+  if (!common::isFile(_texture))
     return;
-  }
 
-  // temp workaround check if the model is a OBJ file
-  {
-    size_t idx = _texture.rfind("meshes");
-    if (idx != std::string::npos)
-    {
-      std::string objFile =
-        common::joinPaths(_texture.substr(0, idx), "meshes", "model.obj");
-      if (common::isFile(objFile))
-        baseName = _texture;
-    }
-  }
+  std::string baseName = AddTextureResource(_texture);
 
   Ogre::Root *root = Ogre2RenderEngine::Instance()->OgreRoot();
   Ogre::TextureGpuManager *textureMgr =
@@ -1418,7 +1458,7 @@ void Ogre2Material::FillUnlitDatablock(Ogre::HlmsUnlitDatablock *_datablock)
 {
   if (!this->textureName.empty())
   {
-    std::string baseName = common::basename(this->textureName);
+    std::string baseName = TextureResourceName(this->textureName);
 
     Ogre::Root *root = Ogre2RenderEngine::Instance()->OgreRoot();
     Ogre::TextureGpuManager *textureMgr =
