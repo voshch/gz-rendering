@@ -15,6 +15,7 @@ set(tests
   segmentation_camera
   shadows
   sky
+  texture
   thermal_camera
   load_unload
   waves
